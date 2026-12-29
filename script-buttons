@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-"""my-desktop: shows ~/Desktop on the wallpaper of the COSMIC desktop. Icons stay where they are dropped, on a grid or anywhere.
-Takes the place of cosmic-files-applet. Places and sizes: ~/.config/my-desktop/layout.json"""
-import copy, json, mmap, os, shutil, signal, socket, struct, subprocess
+"""script-buttons: buttons for your scripts on the COSMIC desktop, on a grid or anywhere. Also shows whatever else is in ~/Desktop.
+Takes the place of cosmic-files-applet. Places and sizes: ~/.config/script-buttons/layout.json"""
+import colorsys, copy, json, mmap, os, re, shutil, signal, socket, struct, subprocess
 import cairo, gi
 gi.require_version("Gdk", "3.0"); gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango
@@ -14,14 +14,17 @@ except Exception:
 
 def desktop_folder():
     """never the home folder itself: some systems have the desktop pointed there, and then every folder would show up here"""
-    d, home = os.environ.get("MY_DESKTOP_DIR") or GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP), os.path.expanduser("~")
+    d, home = os.environ.get("SCRIPT_BUTTONS_DIR") or GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP), os.path.expanduser("~")
     if not d or os.path.realpath(d) == os.path.realpath(home): d = os.path.join(home, "Desktop")
     os.makedirs(d, exist_ok=True); return d.rstrip("/")
 
 
 DESK = desktop_folder()
-CONF = os.path.join(os.environ.get("MY_DESKTOP_CONF") or os.path.expanduser("~/.config/my-desktop"), "layout.json")
+CONF = os.path.join(os.environ.get("SCRIPT_BUTTONS_CONF") or os.path.expanduser("~/.config/script-buttons"), "layout.json")
+PICS = os.path.join(GLib.get_user_data_dir(), "script-buttons")      # the drawn pictures of buttons
+ICONS = next((d for d in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons"), os.path.join(PICS, "icons")) if os.path.isdir(d)), "")      # Lucide, lucide.dev
 SMALL, BIG, STEP = 40, 320, 1.2
+COLORS = ("#7c5cff", "#2f7de1", "#12a594", "#46a758", "#f5a524", "#ee5d3a", "#e5488b", "#5b6170")
 URI = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]
 CSS = b"""
 window.desk, window.desk fixed { background: transparent; }
@@ -108,6 +111,95 @@ def ask(text, start=""):
     e = Gtk.Entry(text=start, activates_default=True, margin=14, width_chars=34); d.get_content_area().add(e); d.show_all()
     r = d.run(); t = e.get_text().strip(); d.destroy()
     return t if r == 1 and t and "/" not in t and t not in (".", "..") else None
+
+
+def symbol(icon, px, color="#fff"):
+    """one of the ready-made icons in a color of your choice"""
+    with open(os.path.join(ICONS, icon + ".svg")) as f: t = f.read().replace("currentColor", color)
+    l = GdkPixbuf.PixbufLoader.new_with_type("svg"); l.connect("size-prepared", lambda l, w, h: l.set_size(px, px)); l.write(t.encode()); l.close(); return l.get_pixbuf()
+
+
+def tile(text, color, icon=None, n=256):
+    """draws a button: a colored tile with an icon on it, or a letter or two"""
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, n, n); c = cairo.Context(s); c.scale(n / 256, n / 256); c.new_sub_path()
+    for i, (x, y) in enumerate(((194, 62), (194, 194), (62, 194), (62, 62))): c.arc(x, y, 56, (i - 1) * 1.5708, i * 1.5708)
+    c.close_path(); q = Gdk.RGBA(); q.parse(color); h, l, a = colorsys.rgb_to_hls(q.red, q.green, q.blue); g = cairo.LinearGradient(0, 0, 0, 256)
+    g.add_color_stop_rgb(0, *colorsys.hls_to_rgb(h, min(1, l + .09), a)); g.add_color_stop_rgb(1, *colorsys.hls_to_rgb(h, max(0, l - .09), a)); c.set_source(g); c.fill()
+    if icon:
+        try: Gdk.cairo_set_source_pixbuf(c, symbol(icon, 148), 54, 54); c.paint(); return s
+        except (OSError, GLib.Error): pass                         # no icons here: letters then
+    c.select_font_face("sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD); c.set_font_size(124 if len(text) < 2 else 96); e = c.text_extents(text)
+    c.move_to(128 - e.width / 2 - e.x_bearing, 128 - e.height / 2 - e.y_bearing); c.set_source_rgb(1, 1, 1); c.show_text(text); return s
+
+
+def letters(name): return "".join(w[0] for w in re.findall(r"\w+", name)[:2]).upper() or "?"
+
+
+def command(what):
+    """the Exec line for a script file, or for anything you could type in a terminal"""
+    p = os.path.expanduser(what.strip())
+    if os.path.isfile(p) and os.access(p, os.X_OK): a = [p] if "%" not in p else ["bash", "-c", '"$0"', p]      # a % in the program's own name confuses GLib
+    elif os.path.isfile(p): a = [{".py": "python3", ".fish": "fish"}.get(os.path.splitext(p)[1], "bash"), p]
+    else: a = ["bash", "-c", what.strip()]
+    return " ".join('"%s"' % re.sub(r'(["`$\\])', r"\\\1", x) for x in a).replace("%", "%%")
+
+
+def make_button(name, what, color, icon=None, pic=None, terminal=False):
+    """writes a button into the desktop folder, gives back its file name"""
+    f, n = name, 2
+    while os.path.lexists(os.path.join(DESK, f + ".desktop")): f = "%s %d" % (name, n); n += 1
+    if not pic: os.makedirs(PICS, exist_ok=True); pic = os.path.join(PICS, f + ".png"); tile(letters(name), color, icon).write_to_png(pic)
+    k = GLib.KeyFile()
+    for a, b in (("Type", "Application"), ("Name", f), ("Exec", command(what)), ("Icon", pic)): k.set_string("Desktop Entry", a, b)
+    k.set_boolean("Desktop Entry", "Terminal", terminal); t = os.path.join(DESK, "." + f + ".new")
+    with open(t, "w") as o: o.write(k.to_data()[0])
+    os.chmod(t, 0o755); os.rename(t, os.path.join(DESK, f + ".desktop")); return f + ".desktop"
+
+
+class NewButton(Gtk.Dialog):
+    def __init__(self):
+        super().__init__(title="New button"); self.add_button("Cancel", 0); self.add_button("Make it", 1); self.set_default_response(1); self.color = COLORS[0]; self.icon = None
+        g = Gtk.Grid(row_spacing=12, column_spacing=12, margin=18); self.name = Gtk.Entry(width_chars=34, activates_default=True); self.what = Gtk.Entry(hexpand=True, activates_default=True, placeholder_text="a script, or anything you'd type in a terminal")
+        find = Gtk.Button(label="Find…"); find.connect("clicked", self.find); w = Gtk.Box(spacing=6); w.pack_start(self.what, True, True, 0); w.add(find); c = Gtk.Box(spacing=6); first = None
+        for x in COLORS:
+            b = Gtk.RadioButton.new_from_widget(first); first = first or b; b.set_mode(False); p = Gtk.CssProvider(); p.load_from_data(("button { background: %s; min-width: 26px; min-height: 26px; border-radius: 8px; border: 3px solid transparent; } button:checked { border-color: @theme_fg_color; }" % x).encode())
+            b.get_style_context().add_provider(p, 800); b.connect("toggled", lambda b, x: b.get_active() and self.draw(color=x), x); c.add(b)
+        self.pic = Gtk.FileChooserButton(title="Picture"); f = Gtk.FileFilter(); f.add_pixbuf_formats(); self.pic.set_filter(f); self.term = Gtk.CheckButton(label="Show what it prints, in a terminal")
+        k = self.get_scale_factor(); light = self.get_style_context().get_color(Gtk.StateFlags.NORMAL).red > .5
+        pick = Gtk.FlowBox(max_children_per_line=11, min_children_per_line=11, homogeneous=True, selection_mode=Gtk.SelectionMode.SINGLE, activate_on_single_click=True); l = Gtk.Label(label="Aa"); l.icon = None; pick.add(l)
+        for n in sorted(x[:-4] for x in (os.listdir(ICONS) if ICONS else []) if x.endswith(".svg")):
+            try: m = Gtk.Image.new_from_surface(Gdk.cairo_surface_create_from_pixbuf(symbol(n, 22 * k, "#fff" if light else "#222"), k, None))
+            except (OSError, GLib.Error): continue
+            m.icon = n; m.set_tooltip_text(n.replace("-", " ")); m.set_size_request(30, 30); pick.add(m)
+        pick.connect("child-activated", lambda w, x: self.draw(icon=x.get_child().icon)); pick.select_child(pick.get_child_at_index(0)); self.see = Gtk.Image(); self.pic.connect("file-set", lambda *a: self.draw()); self.name.connect("changed", lambda *a: self.draw())
+        for i, (l, x) in enumerate((("", self.see), ("Name", self.name), ("Runs", w), ("Color", c), ("Icon", pick), ("Or a picture", self.pic), ("", self.term))): g.attach(Gtk.Label(label=l, xalign=1, valign=Gtk.Align.START if x is pick else Gtk.Align.CENTER), 0, i, 1, 1); g.attach(x, 1, i, 1, 1)
+        self.get_content_area().add(g); self.draw(); self.show_all(); self.name.grab_focus()
+
+    def draw(self, **new):
+        """shows what the button is going to look like"""
+        for a, b in new.items(): setattr(self, a, b)
+        if new: self.pic.unselect_all()
+        k = self.get_scale_factor(); f = None if new else self.pic.get_filename()
+        try:
+            if f: self.see.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(f, 96 * k, 96 * k, True), k, None)); return
+        except GLib.Error: pass
+        s = tile(letters(self.name.get_text()), self.color, self.icon, 96 * k); s.set_device_scale(k, k); self.see.set_from_surface(s)
+
+    def find(self, *a):
+        d = Gtk.FileChooserDialog(title="Which script?", transient_for=self, action=Gtk.FileChooserAction.OPEN); d.add_button("Cancel", 0); d.add_button("This one", 1); d.set_default_response(1)
+        if d.run() == 1 and d.get_filename():
+            self.what.set_text(d.get_filename())
+            if not self.name.get_text(): self.name.set_text(os.path.splitext(os.path.basename(d.get_filename()))[0].replace("-", " ").replace("_", " ").capitalize())
+        d.destroy()
+
+    def ask(self):
+        """gives back the new button's file name, or None"""
+        try:
+            while self.run() == 1:
+                n, w = self.name.get_text().strip(), self.what.get_text().strip()
+                if n and w and "/" not in n and not n.startswith("."): return make_button(n, w, self.color, self.icon, self.pic.get_filename(), self.term.get_active())
+                (self.what if n and not w else self.name).grab_focus()
+        finally: self.destroy()
 
 
 def bring(uris, folder):
@@ -241,7 +333,7 @@ class Desk:
     def __init__(self, app, mon):
         self.app, self.mon = app, mon; self.key = "%s %s" % (mon.get_manufacturer() or "", mon.get_model() or "screen"); self.items = {}; self.wish = None; self.hint = []; self.moving = (); self.band = None
         w = self.win = Gtk.Window(); w.get_style_context().add_class("desk"); w.set_app_paintable(True); v = w.get_screen().get_rgba_visual(); v and w.set_visual(v)
-        GtkLayerShell.init_for_window(w); GtkLayerShell.set_namespace(w, "my-desktop"); GtkLayerShell.set_layer(w, GtkLayerShell.Layer.BOTTOM); GtkLayerShell.set_monitor(w, mon)
+        GtkLayerShell.init_for_window(w); GtkLayerShell.set_namespace(w, "script-buttons"); GtkLayerShell.set_layer(w, GtkLayerShell.Layer.BOTTOM); GtkLayerShell.set_monitor(w, mon)
         for e in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT): GtkLayerShell.set_anchor(w, e, True)
         self.fix = Gtk.Fixed(); eb = Gtk.EventBox(); eb.add(self.fix); eb.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK); w.add(eb); self.area = (0, 0)
         eb.drag_dest_set(Gtk.DestDefaults.ALL, URI, Gdk.DragAction.MOVE | Gdk.DragAction.COPY); eb.connect("drag-data-received", self.got); eb.connect("button-press-event", self.press); eb.connect("scroll-event", self.scroll)
@@ -446,13 +538,16 @@ class Desk:
             def folder():
                 n = ask("Name of the new folder")
                 if n and not os.path.lexists(os.path.join(DESK, n)): A.lay.d["places"][self.key][n] = [x - 50, y - 50]; os.mkdir(os.path.join(DESK, n)); A.lay.save()
+            def button():
+                n = NewButton().ask()
+                if n: A.want[n] = (self.key, x - 60, y - 60); A.soon()
             def tidy(): A.lay.keep(); self.snap()
             def grid():
                 A.lay.d["grid"] = not A.lay.d["grid"]
                 if A.lay.d["grid"]: tidy()
                 A.lay.save()
             def undo(): A.lay.back(); A.fill()
-            A.show(e, [("New folder…", folder), None, ("All icons bigger", lambda: A.all(STEP)), ("All icons smaller", lambda: A.all(1 / STEP)), None, ("Line up to the grid (groups stay)", tidy), ("Grid: turn off" if A.lay.d["grid"] else "Grid: turn on", grid)] + ([("Undo last change", undo)] if A.lay.d["undo"] else []) + [None,
+            A.show(e, [("New button…", button), ("New folder…", folder), None, ("All icons bigger", lambda: A.all(STEP)), ("All icons smaller", lambda: A.all(1 / STEP)), None, ("Line up to the grid (groups stay)", tidy), ("Grid: turn off" if A.lay.d["grid"] else "Grid: turn on", grid)] + ([("Undo last change", undo)] if A.lay.d["undo"] else []) + [None,
                        ("Open the Desktop folder", lambda: Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(DESK).get_uri(), None)), ("Change wallpaper", lambda: subprocess.Popen(["cosmic-settings", "wallpaper"], start_new_session=True))])
             return True
         return False
@@ -549,4 +644,4 @@ class App:
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, signal.SIG_DFL); GLib.set_prgname("my-desktop"); GLib.unix_signal_add(0, signal.SIGTERM, Gtk.main_quit); App(); Gtk.main()
+    signal.signal(signal.SIGINT, signal.SIG_DFL); GLib.set_prgname("script-buttons"); GLib.unix_signal_add(0, signal.SIGTERM, Gtk.main_quit); App(); Gtk.main()

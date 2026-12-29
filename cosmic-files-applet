@@ -1,13 +1,13 @@
 #!/bin/bash
-# COSMIC starts "cosmic-files-applet" for the desktop icons. This one, found first in PATH, shows my-desktop instead,
-# starts it again if it ever stops, and falls back to COSMIC's own icons if it can't run. Undo: my-desktop-off
+# COSMIC starts "cosmic-files-applet" for the desktop icons. This one, found first in PATH, shows script-buttons instead,
+# starts it again if it ever stops, and falls back to COSMIC's own icons if it can't run. Undo: script-buttons-off
 unset WAYLAND_SOCKET
-exec 9>"$XDG_RUNTIME_DIR/my-desktop.lock"; flock -n 9 || exit 0
+exec 9>"$XDG_RUNTIME_DIR/script-buttons.lock"; flock -n 9 || exit 0
 exec >> ~/.cache/desktop-icons.log 2>&1
 quick=0
 while [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; do
-  t=$SECONDS; echo "$(date '+%F %T') my-desktop start"; ~/.local/bin/my-desktop 9>&-; echo "$(date '+%F %T') my-desktop ended, code $?"
+  t=$SECONDS; echo "$(date '+%F %T') script-buttons start"; ~/.local/bin/script-buttons 9>&-; echo "$(date '+%F %T') script-buttons ended, code $?"
   [ $((SECONDS - t)) -lt 5 ] && quick=$((quick + 1)) || quick=0
-  [ $quick -ge 4 ] && { echo "my-desktop won't run, COSMIC's own icons instead"; exec /usr/bin/cosmic-files-applet; }
+  [ $quick -ge 4 ] && { echo "script-buttons won't run, COSMIC's own icons instead"; exec /usr/bin/cosmic-files-applet; }
   sleep 1
 done
