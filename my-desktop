@@ -1,0 +1,552 @@
+#!/usr/bin/python3
+"""my-desktop: shows ~/Desktop on the wallpaper of the COSMIC desktop. Icons stay where they are dropped, on a grid or anywhere.
+Takes the place of cosmic-files-applet. Places and sizes: ~/.config/my-desktop/layout.json"""
+import copy, json, mmap, os, shutil, signal, socket, struct, subprocess
+import cairo, gi
+gi.require_version("Gdk", "3.0"); gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango
+try:
+    from gi.repository import GioUnix
+    AppInfo = GioUnix.DesktopAppInfo
+except Exception:
+    AppInfo = Gio.DesktopAppInfo
+
+
+def desktop_folder():
+    """never the home folder itself: some systems have the desktop pointed there, and then every folder would show up here"""
+    d, home = os.environ.get("MY_DESKTOP_DIR") or GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP), os.path.expanduser("~")
+    if not d or os.path.realpath(d) == os.path.realpath(home): d = os.path.join(home, "Desktop")
+    os.makedirs(d, exist_ok=True); return d.rstrip("/")
+
+
+DESK = desktop_folder()
+CONF = os.path.join(os.environ.get("MY_DESKTOP_CONF") or os.path.expanduser("~/.config/my-desktop"), "layout.json")
+SMALL, BIG, STEP = 40, 320, 1.2
+URI = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]
+CSS = b"""
+window.desk, window.desk fixed { background: transparent; }
+.item { border-radius: 14px; padding: 6px; }
+.item:hover { background: rgba(255,255,255,.13); }
+.item.picked, .item.over { background: rgba(255,255,255,.26); }
+.item label { color: #fff; font-weight: 600; text-shadow: 0 1px 3px rgba(0,0,0,.95), 0 0 2px rgba(0,0,0,.9); }
+"""
+
+
+class Layout:
+    def __init__(self):
+        self.d = {"size": 112, "sizes": {}, "places": {}, "grid": True, "undo": []}
+        try:
+            with open(CONF) as f:
+                self.d.update(json.load(f))
+        except FileNotFoundError:
+            pass
+        except Exception as e:                       # a damaged file is kept aside, never overwritten silently
+            print("layout unreadable:", e, flush=True); os.replace(CONF, CONF + ".damaged")
+
+    def save(self):
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF + ".new", "w") as f:
+            json.dump(self.d, f, indent=1, ensure_ascii=False)
+        os.replace(CONF + ".new", CONF)
+
+    def keep(self):
+        """remember how it is now, for Undo"""
+        self.d["undo"] = (self.d["undo"] + [copy.deepcopy({k: self.d[k] for k in ("size", "sizes", "places")})])[-30:]
+
+    def back(self):
+        if self.d["undo"]: self.d.update(self.d["undo"].pop()); self.save()
+
+    def size(self, n): return self.d["sizes"].get(n, self.d["size"])
+
+
+def info(path):
+    f = Gio.File.new_for_path(path)
+    return f.query_info("standard::*,metadata::custom-icon,thumbnail::path", 0, None)
+
+
+def title(path, i):
+    if path.endswith(".desktop"):
+        try:
+            return AppInfo.new_from_filename(path).get_display_name()
+        except Exception:
+            return os.path.basename(path)[:-8]
+    return i.get_display_name()
+
+
+def picture(path, i, px):
+    """a cairo-ready pixbuf, px big"""
+    theme = Gtk.IconTheme.get_default(); tries = []
+    c = i.get_attribute_string("metadata::custom-icon")
+    if c: tries.append(Gio.File.new_for_uri(c).get_path() if "://" in c else c)
+    if (i.get_content_type() or "").startswith("image/"): tries.append(i.get_attribute_byte_string("thumbnail::path") if px <= 256 else path); tries.append(path)
+    icon = i.get_icon()
+    if path.endswith(".desktop"):
+        try:
+            icon = AppInfo.new_from_filename(path).get_icon() or icon
+        except Exception:
+            pass
+    for t in tries:
+        try:
+            if t: return GdkPixbuf.Pixbuf.new_from_file_at_scale(t, px, px, True)
+        except GLib.Error:
+            pass
+    for ic in (icon, Gio.ThemedIcon.new("text-x-generic")):
+        try:
+            r = theme.lookup_by_gicon(ic, px, Gtk.IconLookupFlags.FORCE_SIZE)
+            if r: return r.load_icon()
+        except GLib.Error:
+            pass
+    p = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, px, px); p.fill(0x88888888); return p
+
+
+def tell(win, text):
+    d = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK, text=text); d.run(); d.destroy()
+
+
+def ask(text, start=""):
+    d = Gtk.Dialog(title=text); d.add_button("Cancel", 0); d.add_button("OK", 1); d.set_default_response(1)
+    e = Gtk.Entry(text=start, activates_default=True, margin=14, width_chars=34); d.get_content_area().add(e); d.show_all()
+    r = d.run(); t = e.get_text().strip(); d.destroy()
+    return t if r == 1 and t and "/" not in t and t not in (".", "..") else None
+
+
+def bring(uris, folder):
+    """move files into a folder (from another disk, like a USB stick: copy); never overwrites, a taken name gets a number"""
+    done, bad = [], []
+    for u in uris:
+        s = Gio.File.new_for_uri(u); p = s.get_path()
+        if not p or os.path.dirname(p) == folder or os.path.abspath(p) == os.path.abspath(folder): continue
+        if os.path.abspath(folder).startswith(os.path.abspath(p) + os.sep): continue
+        b, x = os.path.splitext(os.path.basename(p)); t = os.path.join(folder, b + x); n = 2
+        while os.path.lexists(t): t = os.path.join(folder, "%s %d%s" % (b, n, x)); n += 1
+        try:
+            if os.lstat(p).st_dev != os.stat(folder).st_dev:
+                r = subprocess.run(["cp", "-a", "--", p, t]); assert r.returncode == 0, "copy failed"
+            else:
+                s.move(Gio.File.new_for_path(t), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, None, None)
+            done.append(os.path.basename(t))
+        except Exception as e:
+            bad.append("%s: %s" % (b + x, getattr(e, "message", e)))
+    return done, bad
+
+
+class Item(Gtk.EventBox):
+    def __init__(self, desk, name):
+        super().__init__(); self.desk, self.name, self.path = desk, name, os.path.join(DESK, name); self.at = (0, 0)
+        self.i = info(self.path); self.isdir = os.path.isdir(self.path); px = desk.app.lay.size(name); s = desk.win.get_scale_factor()
+        self.get_style_context().add_class("item"); self.set_above_child(True)
+        self.pix = picture(self.path, self.i, px * s); surf = Gdk.cairo_surface_create_from_pixbuf(self.pix, s, None)
+        b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4); im = Gtk.Image.new_from_surface(surf); im.set_size_request(px, px)
+        l = Gtk.Label(label=title(self.path, self.i), wrap=True, justify=Gtk.Justification.CENTER, lines=2, ellipsize=Pango.EllipsizeMode.END, max_width_chars=max(12, px // 9)); l.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        a = Pango.AttrList(); a.insert(Pango.attr_scale_new(1 + max(0, px - 96) / 480)); l.set_attributes(a)
+        b.add(im); b.add(l); self.add(b)
+        self.connect("button-press-event", self.press); self.connect("enter-notify-event", self.hover, True); self.connect("leave-notify-event", self.hover, False)
+        self.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, URI, Gdk.DragAction.MOVE | Gdk.DragAction.COPY)
+        self.connect("drag-begin", self.begin); self.connect("drag-data-get", lambda w, c, d, *a: d.set_uris([Gio.File.new_for_path(i.path).get_uri() for i in self.group()])); self.connect("drag-end", self.end); self.connect("button-release-event", self.release)
+        if self.isdir:
+            self.drag_dest_set(Gtk.DestDefaults.ALL, URI, Gdk.DragAction.MOVE | Gdk.DragAction.COPY)
+            self.connect("drag-data-received", self.into); self.connect("drag-motion", self.over, True); self.connect("drag-leave", lambda w, c, t: self.over(w, c, 0, 0, t, False))
+
+    def hover(self, w, e, on):
+        if e.detail == Gdk.NotifyType.INFERIOR: return
+        (self.set_state_flags if on else self.unset_state_flags)(Gtk.StateFlags.PRELIGHT, *([False] if on else []))
+
+    def group(self):
+        """this icon first, then the others picked with it"""
+        S = self.desk.app.sel; return [self] + ([i for n, i in self.desk.items.items() if n in S and i is not self] if self.name in S else [])
+
+    def over(self, w, c, x, y, t, on):
+        src = Gtk.drag_get_source_widget(c)
+        if isinstance(src, Item) and self.name in [i.name for i in src.group()]:      # over one of the icons being moved: that is no folder to drop into
+            if on: self.desk.motion(w, c, *self.translate_coordinates(self.desk.fix, x, y), t)
+            return False
+        (self.get_style_context().add_class if on else self.get_style_context().remove_class)("over"); return False
+
+    def begin(self, w, c):
+        self.fresh = False; self.desk.app.carrying = True
+        if self.name not in self.desk.app.sel: self.desk.app.pick([self.name])
+        k = self.desk.win.get_scale_factor(); G = self.group(); at = [(i.at[0] + (i.get_allocated_width() - i.pix.get_width() / k) / 2, i.at[1] + 6) for i in G]; x0 = min(a[0] for a in at); y0 = min(a[1] for a in at)
+        W = max(a[0] + i.pix.get_width() / k for a, i in zip(at, G)) - x0; H = max(a[1] + i.pix.get_height() / k for a, i in zip(at, G)) - y0
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, int(W * k) + 1, int(H * k) + 1); s.set_device_scale(k, k); cr = cairo.Context(s)
+        for a, i in zip(at, G): cr.set_source_surface(Gdk.cairo_surface_create_from_pixbuf(i.pix, k, None), a[0] - x0, a[1] - y0); cr.paint(); i.set_opacity(.35)
+        s.set_device_offset(-(self.at[0] + self.grab[0] - x0) * k, -(self.at[1] + self.grab[1] - y0) * k); Gtk.drag_set_icon_surface(c, s)
+
+    def end(self, *a):
+        self.desk.app.carrying = False
+        for i in self.desk.items.values(): i.set_opacity(1)
+        for d in self.desk.app.desks: d.aim(None)
+
+    def into(self, w, c, x, y, d, inf, t):
+        src = Gtk.drag_get_source_widget(c)
+        if isinstance(src, Item) and self.name in [i.name for i in src.group()]: self.desk.drop(c, *self.translate_coordinates(self.desk.fix, x, y), src, t); return
+        _, bad = bring(d.get_uris() or [], self.path); Gtk.drag_finish(c, not bad, False, t); self.desk.app.soon()
+        if bad: GLib.idle_add(tell, None, "\n".join(bad))
+
+    def press(self, w, e):
+        A = self.desk.app; self.grab = (e.x, e.y); self.fresh = False
+        if e.type == Gdk.EventType.BUTTON_PRESS and e.button == 1 and e.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK): A.pick(A.sel ^ {self.name}); return False      # Ctrl or Shift + click: one more, or one less
+        if self.name not in A.sel: A.pick([self.name])
+        else: self.fresh = e.button == 1                           # pressed on a picked group: maybe it gets dragged, so keep the group for now
+        if e.type == Gdk.EventType._2BUTTON_PRESS and e.button == 1: self.open(); return True
+        if e.button == 3 and e.type == Gdk.EventType.BUTTON_PRESS: self.menu(e); return True
+        return False
+
+    def release(self, w, e):
+        if self.fresh: self.fresh = False; self.desk.app.pick([self.name])
+        return False
+
+    def open(self):
+        try:
+            c = Gdk.Display.get_default().get_app_launch_context()
+            if self.path.endswith(".desktop") and os.access(self.path, os.X_OK): AppInfo.new_from_filename(self.path).launch([], c)
+            else: Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(self.path).get_uri(), c)
+        except Exception as x:
+            tell(None, "That didn't open: %s" % getattr(x, "message", x))
+
+    def resize(self, k):
+        L = self.desk.app.lay; L.keep()
+        for i in self.group(): L.d["sizes"][i.name] = int(max(SMALL, min(BIG, round(L.size(i.name) * k))))
+        L.save(); self.desk.app.fill()
+
+    def rename(self):
+        n = ask("New name", self.i.get_display_name()[:-8] if self.path.endswith(".desktop") else self.i.get_display_name())
+        if not n: return
+        if self.path.endswith(".desktop"): n += ".desktop"
+        t = os.path.join(DESK, n)
+        if n == self.name: return
+        if os.path.lexists(t): tell(None, "There is already something called that."); return
+        if self.path.endswith(".desktop"):
+            with open(self.path) as f: s = f.read().split("\n")
+            k = next((j for j, l in enumerate(s) if l.startswith("Name=")), None)
+            if k is not None:
+                s[k] = "Name=" + n[:-8]
+                with open(self.path, "w") as f: f.write("\n".join(s))
+        os.rename(self.path, t); L = self.desk.app.lay
+        for p in L.d["places"].values():
+            if self.name in p: p[n] = p.pop(self.name)
+        if self.name in L.d["sizes"]: L.d["sizes"][n] = L.d["sizes"].pop(self.name)
+        L.save(); self.desk.app.fill()
+
+    def trash(self):
+        for p in [i.path for i in self.group()]:
+            try: Gio.File.new_for_path(p).trash(None)
+            except GLib.Error as x: tell(None, x.message)
+
+    def menu(self, e):
+        n = len(self.group()); self.desk.app.show(e, ([("Open", self.open), None] if n == 1 else []) + [("Bigger", lambda: self.resize(STEP)), ("Smaller", lambda: self.resize(1 / STEP)), None] + ([("Rename…", self.rename)] if n == 1 else []) + [("Move to trash" if n == 1 else "Move these %d to trash" % n, self.trash)])
+
+
+class Desk:
+    """one see-through layer per screen, between the wallpaper and the windows"""
+    def __init__(self, app, mon):
+        self.app, self.mon = app, mon; self.key = "%s %s" % (mon.get_manufacturer() or "", mon.get_model() or "screen"); self.items = {}; self.wish = None; self.hint = []; self.moving = (); self.band = None
+        w = self.win = Gtk.Window(); w.get_style_context().add_class("desk"); w.set_app_paintable(True); v = w.get_screen().get_rgba_visual(); v and w.set_visual(v)
+        GtkLayerShell.init_for_window(w); GtkLayerShell.set_namespace(w, "my-desktop"); GtkLayerShell.set_layer(w, GtkLayerShell.Layer.BOTTOM); GtkLayerShell.set_monitor(w, mon)
+        for e in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT): GtkLayerShell.set_anchor(w, e, True)
+        self.fix = Gtk.Fixed(); eb = Gtk.EventBox(); eb.add(self.fix); eb.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK); w.add(eb); self.area = (0, 0)
+        eb.drag_dest_set(Gtk.DestDefaults.ALL, URI, Gdk.DragAction.MOVE | Gdk.DragAction.COPY); eb.connect("drag-data-received", self.got); eb.connect("button-press-event", self.press); eb.connect("scroll-event", self.scroll)
+        eb.connect("drag-motion", self.motion); eb.connect("drag-leave", lambda *a: self.aim(None)); self.fix.connect("draw", self.lines); self.fix.connect_after("draw", self.frame); eb.connect("motion-notify-event", self.pull); eb.connect("button-release-event", self.done); self.fix.connect("size-allocate", self.sized); w.show_all()
+
+    def sized(self, w, a):
+        if (a.width, a.height) != self.area and a.width > 50: self.area = (a.width, a.height); GLib.idle_add(self.fill)
+
+    def fill(self):
+        if self.area[0] < 50: return
+        for c in self.fix.get_children(): self.fix.remove(c); c.destroy()
+        L = self.app.lay; P = L.d["places"].setdefault(self.key, {}); self.items = {}; W, H = self.area; new = False
+        names = sorted((n for n in os.listdir(DESK) if not n.startswith(".") and not n.endswith("~")), key=str.lower); boxes = []
+        for n in sorted(names, key=lambda n: n not in P):          # placed ones first, then new ones fill free spots
+            try: it = Item(self, n)
+            except GLib.Error: continue                            # gone again already
+            it.show_all(); _, r = it.get_preferred_size(); w, h = it.wh = (r.width, r.height); k = L.size(n)
+            if n in self.app.sel: it.get_style_context().add_class("picked")
+            q = self.app.want.pop(n, None) if n not in P and self.app.want.get(n, (0,))[0] == self.key else None
+            if q: new = True; P[n] = self.near(it, q[1], q[2], boxes)
+            if n not in P:
+                new = True; P[n] = self.near(it, *self.spot(it, 0, 0), boxes, True) if L.d["grid"] else self.free(w, h, boxes)
+            x = max(0, min(int(P[n][0]), W - w)); y = max(0, min(int(P[n][1]), H - h)); it.at = (x, y); boxes.append((x, y, w, h, k)); self.items[n] = it; self.fix.put(it, x, y)
+        if self.wish:
+            w, self.wish = self.wish, None; self.regroup(w); return
+        if L.d["grid"] and not L.d.get("snapped"): L.d["snapped"] = True; L.keep(); self.snap(); return
+        if new: L.save()
+
+    # the grid: columns and rows a little bigger than an icon, in half steps so groups can sit half a square apart
+    def grid(self):
+        s = self.app.lay.d["size"]; px, py = s + 32, s + 46; W, H = self.area; c, r = max(1, W // px), max(1, H // py)
+        return s, px, py, c, r, (W - c * px) // 2, (H - r * py) // 2
+
+    def spot(self, it, c, r):
+        s, px, py, _, _, ox, oy = self.grid(); return int(ox + (c + 1) * px / 2 - it.wh[0] / 2), int(oy + r * py / 2 + 5 + s / 2 - self.app.lay.size(it.name) / 2)
+
+    def cell(self, it, x, y):
+        s, px, py, cs, rs, ox, oy = self.grid(); k = self.app.lay.size(it.name)
+        return max(0, min(2 * cs - 2, round((x + it.wh[0] / 2 - ox) * 2 / px) - 1)), max(0, min(2 * rs - 2, round((y + k / 2 - 5 - s / 2 - oy) * 2 / py)))
+
+    def near(self, it, x, y, boxes, columns=False):
+        """the closest free square to x, y (columns: the first free one, top to bottom)"""
+        if columns:
+            _, _, _, cs, rs, _, _ = self.grid()
+            for c in range(0, 2 * cs - 1, 2):
+                for r in range(0, 2 * rs - 1, 2):
+                    if self.clear(it, *self.spot(it, c, r), boxes): return list(self.spot(it, c, r))
+        q = self.together([it], [(0, 0)], x, y, boxes); return list(q[0]) if q else [int(x), int(y)]
+
+    def clear(self, it, a, b, boxes, e=9):
+        w, h = it.wh; return not any(a + e < p + m - e and p + e < a + w - e and b + e < q + n - e and q + e < b + h - e for p, q, m, n, _ in boxes)
+
+    def together(self, its, cells, x, y, boxes):
+        """closest free squares for icons that move as one group; the first of them wants to be at x, y. Prefers to be in line with icons next to it"""
+        _, px, py, cs, rs, _, _ = self.grid(); c0, r0 = cells[0]; best = None; size = self.app.lay.size
+        def crooked(at):
+            close = False
+            for i, (a, b) in zip(its, at):
+                for p, q, m, _, k in boxes:
+                    dx, dy = abs(a + i.wh[0] / 2 - p - m / 2), abs(b + size(i.name) / 2 - q - k / 2)
+                    if dx < 1.3 * px and dy < 1.3 * py:
+                        if dx < 2 or dy < 2 or (abs(dx - px) < 2 and abs(dy - py) < 2): return 0      # same row, same column, or neatly corner to corner
+                        close = True
+            return (.4 * min(px, py)) ** 2 if close else 0
+        todo = [((a - x) ** 2 + (b - y) ** 2, c - c0, r - r0) for c in range(2 * cs - 1) for r in range(2 * rs - 1) for a, b in (self.spot(its[0], c, r),)]
+        for d, dc, dr in sorted(todo):
+            if best and d >= best[0]: break
+            at = []
+            for i, (c, r) in zip(its, cells):
+                if not (0 <= c + dc <= 2 * cs - 2 and 0 <= r + dr <= 2 * rs - 2): break
+                q = self.spot(i, c + dc, r + dr)
+                if not self.clear(i, *q, boxes): break
+                at.append(q)
+            else:
+                d += crooked(at)
+                if not best or d < best[0]: best = (d, at)
+        return best and best[1]
+
+    def snap(self, at=None):
+        """everyone to the closest square, so groups stay groups"""
+        at = at or {n: i.at for n, i in self.items.items()}; boxes = []; P = self.app.lay.d["places"][self.key]
+        def off(n): a = self.spot(self.items[n], *self.cell(self.items[n], *at[n])); return (a[0] - at[n][0]) ** 2 + (a[1] - at[n][1]) ** 2
+        for n in sorted(at, key=off):
+            it = self.items[n]; x, y = self.near(it, *at[n], boxes); boxes.append((x, y) + it.wh + (self.app.lay.size(n),)); it.at = (x, y); P[n] = [x, y]; self.fix.move(it, x, y)
+        self.app.lay.save()
+
+    def shape(self):
+        """which square everyone is on, and where its middle is"""
+        return {n: self.cell(i, *i.at) + (i.at[0] + i.wh[0] / 2, i.at[1] + self.app.lay.size(n) / 2) for n, i in self.items.items()}
+
+    def regroup(self, was):
+        """after all icons got another size: every little group keeps its shape and its place on the screen"""
+        _, px, py, _, _, _, _ = self.grid(); left = [n for n in was if n in self.items]; groups = []; boxes = []; P = self.app.lay.d["places"][self.key]
+        while left:
+            g = [left.pop(0)]
+            for n in g:                                            # everyone right next to someone in the group belongs to it
+                for m in [m for m in left if abs(was[m][0] - was[n][0]) <= 2 and abs(was[m][1] - was[n][1]) <= 2]: left.remove(m); g.append(m)
+            groups.append(g)
+        for g in sorted(groups, key=len, reverse=True):
+            its = [self.items[n] for n in g]; mid = [sum(was[n][k] for n in g) / len(g) for k in range(4)]; size = self.app.lay.size
+            want = [(mid[2] + (was[n][0] - mid[0]) * px / 2 - i.wh[0] / 2, mid[3] + (was[n][1] - mid[1]) * py / 2 - size(n) / 2) for n, i in zip(g, its)]
+            at = self.together(its, [was[n][:2] for n in g], *want[0], boxes) or [None] * len(g)
+            for n, i, q, w in zip(g, its, at, want):
+                x, y = q or self.near(i, *w, boxes); boxes.append((x, y) + i.wh + (size(n),)); i.at = (x, y); P[n] = [x, y]; self.fix.move(i, x, y)
+        self.app.lay.save()
+
+    def land(self, src, x, y):
+        """where the icon let go at x, y ends up, and the ones picked with it: [(icon, x, y)]"""
+        G = [i for i in src.group() if i.name in self.items]; its = [self.items[i.name] for i in G]; names = {i.name for i in its}
+        if self.app.lay.d["grid"]:
+            boxes = [i.at + i.wh + (self.app.lay.size(i.name),) for i in self.items.values() if i.name not in names]; at = self.together(its, [i.desk.cell(i, *i.at) for i in G], x, y, boxes)
+            if at: return [(i,) + tuple(q) for i, q in zip(its, at)]
+            at = []
+            for g, i in zip(G, its): q = self.near(i, x + g.at[0] - src.at[0], y + g.at[1] - src.at[1], boxes); boxes.append(tuple(q) + i.wh + (self.app.lay.size(i.name),)); at.append((i,) + tuple(q))
+            return at
+        dx, dy = x - src.at[0], y - src.at[1]                      # no grid: exactly there, the group stops at the edge as a whole
+        dx = max(-min(g.at[0] for g in G), min(dx, min(self.area[0] - g.at[0] - g.wh[0] for g in G))); dy = max(-min(g.at[1] for g in G), min(dy, min(self.area[1] - g.at[1] - g.wh[1] for g in G)))
+        return [(i, g.at[0] + dx, g.at[1] + dy) for g, i in zip(G, its)]
+
+    def aim(self, hint):
+        hint = hint or []
+        if hint != self.hint: self.hint = hint; self.fix.queue_draw()
+
+    def motion(self, w, c, x, y, t):
+        src = Gtk.drag_get_source_widget(c)
+        if isinstance(src, Item) and src.name in self.items and self.app.lay.d["grid"]:
+            L = self.land(src, x - src.grab[0], y - src.grab[1]); self.moving = {i.name for i, _, _ in L}; self.aim([(a, b) + i.wh for i, a, b in L])
+        return False
+
+    def lines(self, w, cr):
+        if not self.hint: return False
+        def box(x, y, a, b, k):
+            for i, (p, q) in enumerate(((x + a - k, y + k), (x + a - k, y + b - k), (x + k, y + b - k), (x + k, y + k))): cr.arc(p, q, k, (i - 1) * 1.5708, i * 1.5708)
+            cr.close_path()
+        s, px, py, cs, rs, ox, oy = self.grid(); cr.set_source_rgba(1, 1, 1, .34)
+        for c in range(2 * cs - 1):
+            for r in range(2 * rs - 1): cr.arc(ox + (c + 1) * px / 2, oy + r * py / 2 + 5 + s / 2, 2, 0, 6.2832); cr.fill()
+        cr.set_line_width(1.5); cr.set_source_rgba(.45, .85, 1, .9)      # a line when it lands in line with another icon
+        for x, y, a, b in self.hint:
+            mx, my = x + a // 2, y
+            for i in self.items.values():
+                if i.name in self.moving: continue
+                if abs(i.at[0] + i.wh[0] // 2 - mx) < 2: cr.move_to(mx + .5, min(y, i.at[1])); cr.line_to(mx + .5, max(y + b, i.at[1] + i.wh[1])); cr.stroke()
+                if abs(i.at[1] - my) < 2: q = y + b // 2 - 12; cr.move_to(min(x, i.at[0]), q + .5); cr.line_to(max(x + a, i.at[0] + i.wh[0]), q + .5); cr.stroke()
+        cr.set_source_rgba(1, 1, 1, .30)
+        for h in self.hint: box(*h, 14); cr.fill()
+        return False
+
+    # picking several: hold the mouse on an empty spot and draw a box around them
+    def pull(self, w, e):
+        if not self.band: return False
+        self.band[2:4] = [e.x, e.y]; x0, x1 = sorted(self.band[0:3:2]); y0, y1 = sorted(self.band[1:4:2])
+        self.app.pick(self.band[4] | {n for n, i in self.items.items() if i.at[0] + 8 < x1 and x0 < i.at[0] + i.wh[0] - 8 and i.at[1] + 8 < y1 and y0 < i.at[1] + i.wh[1] - 8}); self.fix.queue_draw(); return True
+
+    def done(self, w, e):
+        if self.band: self.band = None; self.fix.queue_draw()
+        return False
+
+    def frame(self, w, cr):
+        if self.band:
+            x, y, a, b = self.band[:4]; cr.rectangle(min(x, a) + .5, min(y, b) + .5, abs(a - x), abs(b - y)); cr.set_source_rgba(.45, .85, 1, .18); cr.fill_preserve(); cr.set_source_rgba(.45, .85, 1, .9); cr.set_line_width(1.5); cr.stroke()
+        return False
+
+    def free(self, w, h, boxes):
+        W, H = self.area
+        for x in range(24, max(25, W - w), 24):
+            for y in range(24, max(25, H - h), 24):
+                if not any(x < a + c and a < x + w and y < b + d and b < y + h for a, b, c, d, _ in boxes): return [x, y]
+        return [24, 24]
+
+    def drop(self, c, x, y, src, t):
+        Gtk.drag_finish(c, True, False, t)
+        if src.name not in self.items: return
+        L = self.land(src, x - src.grab[0], y - src.grab[1]); self.app.lay.keep(); self.aim(None)
+        for it, a, b in L:
+            w, h = it.wh; a = int(max(0, min(a, self.area[0] - w))); b = int(max(0, min(b, self.area[1] - h))); it.at = (a, b); self.app.lay.d["places"][self.key][it.name] = [a, b]; self.fix.move(it, a, b)
+        self.app.lay.save()
+
+    def got(self, w, c, x, y, d, inf, t):
+        src = Gtk.drag_get_source_widget(c)
+        if isinstance(src, Item): self.drop(c, x, y, src, t); return
+        done, bad = bring(d.get_uris() or [], DESK); Gtk.drag_finish(c, not bad, False, t); P = self.app.lay.d["places"].setdefault(self.key, {})
+        self.aim(None)
+        if not self.app.lay.d["grid"]:
+            for k, n in enumerate(done): P[n] = [x - 60 + k * 40, y - 60 + k * 40]
+        else: self.app.want = {n: (self.key, x - 60, y - 60) for n in done}
+        self.app.lay.save(); self.app.soon()
+        if bad: GLib.idle_add(tell, None, "\n".join(bad))
+
+    def scroll(self, w, e):
+        if not e.state & Gdk.ModifierType.CONTROL_MASK: return False
+        ok, dx, dy = e.get_scroll_deltas(); up = dy < 0 if ok else e.direction == Gdk.ScrollDirection.UP
+        self.app.all(1.06 if up else 1 / 1.06); return True
+
+    def press(self, w, e):
+        if Gtk.get_event_widget(e) is not w: return False           # that was on an icon
+        more = e.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
+        if not more: self.app.pick(())
+        if e.button == 1 and e.type == Gdk.EventType.BUTTON_PRESS: self.band = [e.x, e.y, e.x, e.y, set(self.app.sel)]; return True
+        if e.button == 3 and e.type == Gdk.EventType.BUTTON_PRESS:
+            x, y = e.x, e.y; A = self.app
+            def folder():
+                n = ask("Name of the new folder")
+                if n and not os.path.lexists(os.path.join(DESK, n)): A.lay.d["places"][self.key][n] = [x - 50, y - 50]; os.mkdir(os.path.join(DESK, n)); A.lay.save()
+            def tidy(): A.lay.keep(); self.snap()
+            def grid():
+                A.lay.d["grid"] = not A.lay.d["grid"]
+                if A.lay.d["grid"]: tidy()
+                A.lay.save()
+            def undo(): A.lay.back(); A.fill()
+            A.show(e, [("New folder…", folder), None, ("All icons bigger", lambda: A.all(STEP)), ("All icons smaller", lambda: A.all(1 / STEP)), None, ("Line up to the grid (groups stay)", tidy), ("Grid: turn off" if A.lay.d["grid"] else "Grid: turn on", grid)] + ([("Undo last change", undo)] if A.lay.d["undo"] else []) + [None,
+                       ("Open the Desktop folder", lambda: Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(DESK).get_uri(), None)), ("Change wallpaper", lambda: subprocess.Popen(["cosmic-settings", "wallpaper"], start_new_session=True))])
+            return True
+        return False
+
+
+class Windows:
+    """tells which programs have a window open (Wayland's ext_foreign_toplevel_list_v1, spoken directly)"""
+    def __init__(self, seen):
+        self.seen, self.open, self.buf = seen, {}, b""; self.s = s = socket.socket(socket.AF_UNIX)
+        s.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ.get("WAYLAND_DISPLAY", "wayland-0"))); self.send(1, 1, struct.pack("=I", 2)); GLib.io_add_watch(s, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.read)
+
+    def send(self, o, op, a=b""): self.s.sendall(struct.pack("=II", o, (8 + len(a)) << 16 | op) + a)
+
+    def read(self, *a):
+        try: new = self.s.recv(65536)
+        except OSError: new = b""
+        if not new: return False
+        self.buf += new
+        while len(self.buf) >= 8:
+            o, h = struct.unpack("=II", self.buf[:8]); n, op = h >> 16, h & 0xffff
+            if n < 8 or len(self.buf) < n: break
+            a, self.buf = self.buf[8:n], self.buf[n:]
+            if o == 2 and op == 0:
+                name, l = struct.unpack("=II", a[:8]); t = a[8:8 + l]
+                if t == b"ext_foreign_toplevel_list_v1\0": self.send(2, 0, struct.pack("=II", name, l) + t + b"\0" * (-l % 4) + struct.pack("=II", 1, 3))
+            elif o == 3 and op == 0: self.open[struct.unpack("=I", a[:4])[0]] = ""
+            elif o in self.open and op == 0: del self.open[o]; self.send(o, 0)
+            elif o in self.open and op == 3: self.open[o] = a[4:3 + struct.unpack("=I", a[:4])[0]].decode("utf-8", "replace"); self.seen(self.open[o])
+        return True
+
+
+class App:
+    def __init__(self):
+        self.lay = Layout(); self.want = {}; self.desks = []; self.timer = 0; self.sel = set(); self.m = None; self.home = None; self.flawed = None; self.carrying = False; self.windows = None
+        p = Gtk.CssProvider(); p.load_from_data(CSS); Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, 700)
+        self.d = Gdk.Display.get_default(); self.d.connect("monitor-added", self.screens); self.d.connect("monitor-removed", self.screens); self.screens()
+        self.watch = Gio.File.new_for_path(DESK).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None); self.watch.connect("changed", lambda *a: self.soon())
+        try: self.windows = Windows(self.opened)
+        except OSError as e: self.windows = None; print("window list:", e, flush=True)
+
+    # Some systems (Void, for one) ship a COSMIC Files that opens a see-through desktop of its own over this one: the icons would stop reacting. So step in front of it again
+    def opened(self, program):
+        if program == "com.system76.CosmicFiles" and self.covers(): GLib.timeout_add(900, self.front)
+
+    def covers(self):
+        if self.flawed is None:
+            try:
+                with open(shutil.which("cosmic-files"), "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m: self.flawed = m.find(b"already had surface ID") >= 0
+            except (OSError, TypeError, ValueError): self.flawed = False
+        return self.flawed
+
+    def front(self):
+        if self.carrying: return True                              # not in the middle of a drag
+        for d in self.desks: d.win.hide(); d.win.show()
+        return False
+
+    def screens(self, *a): GLib.timeout_add(300, self.rebuild) if a else self.rebuild()
+
+    def rebuild(self):
+        for k in self.desks: k.win.destroy()
+        self.desks = [Desk(self, self.d.get_monitor(i)) for i in range(self.d.get_n_monitors())]
+        if self.windows and "com.system76.CosmicFiles" in self.windows.open.values() and self.covers(): GLib.timeout_add(900, self.front)
+        return False
+
+    def soon(self):
+        if self.timer: GLib.source_remove(self.timer)
+        def go(): self.timer = 0; self.fill(); return False
+        self.timer = GLib.timeout_add(180, go)
+
+    def fill(self):
+        for k in self.desks: k.fill()
+        self.pick(n for n in self.sel if any(n in k.items for k in self.desks))
+
+    def all(self, k):
+        L = self.lay.d; self.lay.keep(); fresh = not self.home or self.home[1] != L["places"] or len(self.home[0]) != len(self.desks)
+        if fresh: self.home = [[d.shape() for d in self.desks], None]  # how it was before the first size change, so smaller after bigger puts everyone back
+        L["size"] = int(max(SMALL, min(BIG, round(L["size"] * k)))); L["sizes"] = {n: int(max(SMALL, min(BIG, round(s * k)))) for n, s in L["sizes"].items()}
+        for d, c in zip(self.desks, self.home[0]): d.wish = c if L["grid"] else None
+        self.lay.save(); self.fill(); self.home[1] = copy.deepcopy(L["places"])
+
+    def pick(self, names):
+        """these are picked now, nothing else"""
+        self.sel = set(names)
+        for d in self.desks:
+            for n, i in d.items.items(): (i.get_style_context().add_class if n in self.sel else i.get_style_context().remove_class)("picked")
+
+    def show(self, e, rows):
+        m = self.m = Gtk.Menu()
+        for r in rows:
+            i = Gtk.SeparatorMenuItem() if r is None else Gtk.MenuItem(label=r[0])
+            if r: i.connect("activate", lambda w, f: GLib.idle_add(lambda: (f(), False)[1]), r[1])
+            m.append(i)
+        m.show_all(); m.popup_at_pointer(e)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.SIG_DFL); GLib.set_prgname("my-desktop"); GLib.unix_signal_add(0, signal.SIGTERM, Gtk.main_quit); App(); Gtk.main()
