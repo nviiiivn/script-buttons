@@ -2,6 +2,8 @@
 # COSMIC starts "cosmic-files-applet" for the desktop icons. This one, found first in PATH, shows script-buttons instead,
 # starts it again if it ever stops, and falls back to COSMIC's own icons if it can't run. Undo: script-buttons-off
 unset WAYLAND_SOCKET
+# started by hand or over ssh, DISPLAY is missing and RustDesk and other X programs won't open from the buttons: take it from COSMIC's panel
+[ -n "$DISPLAY" ] || export DISPLAY="$(tr '\0' '\n' < "/proc/$(pgrep -u "$USER" -x cosmic-panel | head -1)/environ" 2>/dev/null | sed -n 's/^DISPLAY=//p')"
 exec 9>"$XDG_RUNTIME_DIR/script-buttons.lock"; flock -n 9 || exit 0
 exec >> ~/.cache/desktop-icons.log 2>&1
 quick=0
